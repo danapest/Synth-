@@ -147,6 +147,39 @@ async function suite() {
     assert.ok(sharp > 0 && sharp !== nat);
   });
 
+  await t('free draw: lines can be duplicated — copy-drag (toggle and Alt), Duplicate button, no stacked invisible copy', async (page) => {
+    const g = await fdGeo(page);
+    await mouseDrag(page, [[g.l + 100, g.t + 300], [g.l + 400, g.t + 300]], 10);
+    const orig = (await proj(page)).tracks[0].lines[0].raw;
+    await setPrefs(page, { tool: 'select', snap: 'off', dupMode: true });
+    const before = await undoLen(page);
+    await mouseDrag(page, [[g.l + 250, g.t + 300], [g.l + 250, g.t + 200], [g.l + 420, g.t + 200]], 8);
+    let ls = await linesOf(page);
+    assert.equal(ls.length, 2, 'copy created');
+    assert.deepEqual(ls[0].raw, orig, 'original untouched');
+    assert.ok(ls[1].raw[0][0] > orig[0][0] + 1 && ls[1].raw[0][1] > orig[0][1], 'copy was moved away');
+    assert.equal(await undoLen(page), before + 1, 'one undo step');
+    await page.keyboard.press('Control+z'); assert.equal((await linesOf(page)).length, 1);
+    await page.keyboard.press('Control+Shift+z'); assert.equal((await linesOf(page)).length, 2);
+    // click without moving must not leave an invisible copy on top of the original
+    await page.mouse.click(g.l + 150, g.t + 300);
+    assert.equal((await linesOf(page)).length, 2, 'no stacked copy');
+    // Alt-drag copies even with the toggle off
+    await setPrefs(page, { dupMode: false });
+    await page.keyboard.down('Alt'); await mouseDrag(page, [[g.l + 130, g.t + 300], [g.l + 130, g.t + 380]], 8); await page.keyboard.up('Alt');
+    assert.equal((await linesOf(page)).length, 3);
+    // Duplicate button puts a visible copy next to the selected line
+    const srcId = await A(page, () => window.__dys.fd.selected);
+    await page.click('#toolbar >> text=Дубль');
+    ls = await linesOf(page); assert.equal(ls.length, 4);
+    const sel = await A(page, () => window.__dys.fd.selected);
+    assert.notEqual(sel, srcId, 'the copy becomes selected');
+    const src = ls.find((l) => l.id === srcId), copy = ls.find((l) => l.id === sel);
+    assert.ok(Math.abs(copy.raw[0][0] - src.raw[0][0]) > 0.5 || Math.abs(copy.raw[0][1] - src.raw[0][1]) > 1, 'copy is offset, not hidden under the original');
+    await sleep(600); await page.reload(); await page.waitForFunction(() => window.__dys);
+    assert.equal((await linesOf(page)).length, 4, 'copies survive reload');
+  });
+
   await t('free draw: select tool moves a line, one undo step, eraser deletes', async (page) => {
     const g = await fdGeo(page);
     await mouseDrag(page, [[g.l + 100, g.t + 300], [g.l + 400, g.t + 300]], 10);

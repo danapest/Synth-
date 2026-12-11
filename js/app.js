@@ -229,6 +229,8 @@ class App {
       amt.value = this.prefs.amount; tb.append(amt);
       btn('♪ Лад', () => { this.prefs.snapScale = !this.prefs.snapScale; this.persistPrefs(); this.fd.applyStyleToSelected(); this.refreshUi(); }, { active: () => this.prefs.snapScale, title: 'Прив’язка до нот ладу' });
       sep();
+      btn('⧉ Копія', () => { this.prefs.dupMode = !this.prefs.dupMode; this.persistPrefs(); this.refreshUi(); this.toast(this.prefs.dupMode ? 'Інструмент «Вибір»: перетягування створює копію лінії' : 'Перетягування переміщує лінію', 2200); }, { active: () => this.prefs.dupMode, title: 'Копіювати лінію при перетягуванні (або тримайте Alt)', wide: true });
+      btn('Дубль', () => { if (!this.fd.selected) { this.toast('Спершу виберіть лінію інструментом «Вибір»'); return; } this.fd.duplicateSelected(); }, { title: 'Дублювати вибрану лінію', wide: true });
       btn('Лінія…', () => this.openLineSheet(), { wide: true });
       btn('⤢', () => { this.fd.vp.fitX(); this.fd.vp.fitY(); this.invalidate(); }, { title: 'Показати все' });
     } else if (v === 'notes') {

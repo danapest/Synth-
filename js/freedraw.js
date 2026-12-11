@@ -101,9 +101,14 @@ export class FreeDraw {
     } else {
       const hit = this.hitLine(p.x, p.y);
       if (hit) {
-        this.selected = hit.line.id; app.setActiveTrack(hit.track.id);
         app.store.begin();
-        this.drag = { id: hit.line.id, x: p.x, y: p.y, raw: hit.line.raw.map((q) => [q[0], q[1]]) };
+        let line = hit.line, dup = false;
+        if (app.prefs.dupMode || e.altKey) { // copy-drag: the original stays, a copy is dragged away
+          const copy = { id: uid(), raw: line.raw.map((q) => [q[0], q[1]]), mode: line.mode, amount: line.amount, snap: line.snap };
+          computeLine(copy, this.project); hit.track.lines.push(copy); line = copy; dup = true;
+        }
+        this.selected = line.id; app.setActiveTrack(hit.track.id);
+        this.drag = { id: line.id, x: p.x, y: p.y, raw: line.raw.map((q) => [q[0], q[1]]), dup, moved: false };
       } else this.selected = null;
       app.refreshUi();
     }
@@ -127,6 +132,8 @@ export class FreeDraw {
     } else if (this.drag) {
       const f = this.findLine(this.drag.id); if (!f) return;
       const vp = this.vp, d = this.drag;
+      if (!d.moved && Math.hypot(p.x - d.x, p.y - d.y) < 3) return;
+      d.moved = true;
       let dt = (p.x - d.x) / vp.ppb, dp = -(p.y - d.y) / vp.ppm;
       const step = snapStep(app.prefs.snap);
       if (step && !e.shiftKey) { const s0 = d.raw[0][0]; dt = snapRound(s0 + dt, step) - s0; }
@@ -157,8 +164,9 @@ export class FreeDraw {
       this.erasing = false; this.lastErase = null;
       app.store.commit('Стерти');
     } else if (this.drag) {
-      this.drag = null;
-      app.store.commit('Перемістити лінію');
+      const d = this.drag; this.drag = null;
+      if (d.dup && !d.moved) { app.store.cancel(); this.selected = null; app.toast('Перетягніть лінію, щоб створити копію', 1800); } // a copy lying exactly on the original would be invisible
+      else app.store.commit(d.dup ? 'Копія лінії' : 'Перемістити лінію');
     }
     app.invalidate();
   }
@@ -208,7 +216,10 @@ export class FreeDraw {
     const tMax = this.vp.tMax, ts = f.line.raw.map((q) => q[0]);
     const span = Math.max(...ts) - Math.min(...ts);
     const dt = Math.max(...ts) + span <= tMax ? span : 0;
-    const copy = { id: uid(), raw: f.line.raw.map((q) => [q[0] + dt, q[1]]), mode: f.line.mode, amount: f.line.amount, snap: f.line.snap };
+    // no room to the right: stack the copy 4 semitones higher (or lower at the top edge) so it is not hidden under the original
+    let raw = moveLineRaw(f.line.raw, dt, dt ? 0 : 4, tMax);
+    if (!dt && Math.abs(raw[0][1] - f.line.raw[0][1]) < 1) raw = moveLineRaw(f.line.raw, 0, -4, tMax);
+    const copy = { id: uid(), raw, mode: f.line.mode, amount: f.line.amount, snap: f.line.snap };
     this.app.store.transact('Дублювати лінію', (p) => { computeLine(copy, p); f.track.lines.push(copy); });
     this.selected = copy.id;
   }
