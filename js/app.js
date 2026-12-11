@@ -10,7 +10,7 @@ import { FreeDraw } from './freedraw.js';
 import { PianoRoll } from './pianoroll.js';
 import { DrumSeq } from './drumseq.js';
 import { MODES } from './curve.js';
-import { harmonize, mutateNotes, bassFromTrack } from './ops.js';
+import { harmonize, mutateNotes, bassFromTrack, rangeClip, rangePaste, rangeClear, transformTrack } from './ops.js';
 import { saveProject, loadLastProject, listProjects, loadProject, deleteProject, loadPrefs, savePrefs } from './storage.js';
 import { downloadJson, downloadMidi, downloadWav } from './export.js';
 
@@ -28,7 +28,9 @@ const NOTE_LETTERS = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#'
 
 class App {
   constructor() {
-    this.prefs = { snap: '1/16', tool: 'draw', mode: 'natural', amount: 35, snapScale: false, showScale: true, dupMode: false, monitor: true, view: 'draw', trackId: null, loop: true, ...loadPrefs() };
+    this.prefs = { snap: '1/16', tool: 'draw', mode: 'natural', amount: 35, snapScale: false, showScale: true, dupMode: false, monitor: true, view: 'draw', trackId: null, loop: true, rangeScope: 'all', ...loadPrefs() };
+    if (!['draw', 'select', 'erase', 'range'].includes(this.prefs.tool)) this.prefs.tool = 'draw';
+    this.range = null; this.rangeClip = null; this.rangeAnchor = null; // bar range: {t0, t1} in beats
     this.store = new Store(loadLastProject());
     this.engine = null; this.transport = null;
     this.dirty = true; this.saveTimer = null; this.saveFailed = false;
@@ -89,6 +91,8 @@ class App {
   onCommit(evt) {
     this.syncAudio();
     for (const ed of Object.values(this.editors)) ed.onProjectChange();
+    const tMax = this.project.bars * BEATS_PER_BAR;
+    if (this.range) { if (this.range.t0 >= tMax - 1e-9) this.range = null; else this.range.t1 = Math.min(this.range.t1, tMax); }
     this.drums.refresh();
     this.scheduleSave();
     if (this.prefs.view === 'mix') this.buildMix();
@@ -110,7 +114,7 @@ class App {
     if (this.transport) this.transport.stop();
     this.saveNow();
     computeAllLines(p);
-    this.activeTrackId = null;
+    this.activeTrackId = null; this.range = null; this.rangeClip = null;
     this.store.load(p);
     this.fd.selected = null; this.pr.sel = new Set(); this.pr.marker = 0;
     this.fd.vp.setTMax(p.bars * BEATS_PER_BAR); this.fd.vp.fitX(); this.fd.vp.fitY();
@@ -134,6 +138,137 @@ class App {
       p.id = uid(); p.updated = Date.now();
       this.loadProjectObject(p); this.closeSheet(); this.toast('Імпортовано: ' + p.name);
     } catch (e) { this.toast('Помилка імпорту: ' + (e.message || e), 5000); }
+  }
+
+  // ---------- bar ranges: select bars, copy/duplicate them across all tracks, keep the layout ----------
+  rangeStart(t, shift) { this.rangeAnchor = { t, step: shift ? 1 : BEATS_PER_BAR }; this.rangeUpdate(t); }
+  rangeUpdate(t) {
+    const a = this.rangeAnchor; if (!a) return;
+    const tMax = this.project.bars * BEATS_PER_BAR;
+    const f = (x) => Math.floor(clamp(x, 0, tMax - 1e-6) / a.step) * a.step;
+    const x0 = f(a.t), x1 = f(t);
+    this.range = { t0: Math.min(x0, x1), t1: Math.min(tMax, Math.max(x0, x1) + a.step) };
+    this.invalidate();
+  }
+  rangeEnd() { this.rangeAnchor = null; this.refreshUi(); }
+  setRange(t0, t1) {
+    const tMax = this.project.bars * BEATS_PER_BAR;
+    t0 = clamp(t0, 0, tMax - 1); t1 = clamp(t1, t0 + 1, tMax);
+    this.range = { t0, t1 }; this.invalidate(); this.refreshUi();
+  }
+  clearRange() { this.range = null; this.invalidate(); this.refreshUi(); }
+  drawRange(g, vp, h) {
+    const r = this.range; if (!r) return;
+    const x0 = vp.timeToX(r.t0), x1 = vp.timeToX(r.t1);
+    if (x1 < 0 || x0 > vp.w) return;
+    g.fillStyle = 'rgba(255,224,138,.12)'; g.fillRect(x0, 0, x1 - x0, h);
+    g.strokeStyle = 'rgba(255,224,138,.9)'; g.lineWidth = 2; g.beginPath(); g.moveTo(x0 + 1, 0); g.lineTo(x0 + 1, h); g.moveTo(x1 - 1, 0); g.lineTo(x1 - 1, h); g.stroke();
+    const a = Math.floor(r.t0 / BEATS_PER_BAR) + 1, b = Math.ceil(r.t1 / BEATS_PER_BAR);
+    g.fillStyle = 'rgba(255,224,138,.95)'; g.font = '600 11px -apple-system, system-ui, sans-serif'; g.textAlign = 'left'; g.textBaseline = 'bottom';
+    g.fillText(`Такти ${a}${b > a ? '–' + b : ''}`, Math.max(x0, 0) + 8, h - 6);
+  }
+  needRange() { if (!this.range) { this.toast('Спершу виберіть такти інструментом «▭ Такти»'); return false; } return true; }
+  clipCount(clip) { return clip.items.reduce((a, it) => [a[0] + it.notes.length, a[1] + it.lines.length], [0, 0]); }
+  rangeCopy() {
+    if (!this.needRange()) return;
+    const tr = this.activeTrack();
+    const clip = rangeClip(this.project, this.range.t0, this.range.t1, this.prefs.rangeScope, tr && tr.id);
+    this.rangeClip = clip;
+    const [n, l] = this.clipCount(clip);
+    this.toast(n + l ? `Скопійовано: нот ${n}, ліній ${l}` : 'У вибраних тактах немає нот чи ліній');
+  }
+  syncLength(barsBefore) {
+    if (this.project.bars === barsBefore) return;
+    for (const ed of Object.values(this.editors)) ed.vp.setTMax(this.project.bars * BEATS_PER_BAR);
+    if (this.transport) this.transport.resync();
+  }
+  // Paste the copied bars at the start of the selected bars (or at the paste marker).
+  rangePasteHere() {
+    const clip = this.rangeClip;
+    if (!clip) { this.toast('Спершу скопіюйте такти'); return; }
+    const at = this.range ? this.range.t0 : this.pr.marker, tr = this.activeTrack(), before = this.project.bars;
+    let res;
+    this.store.transact('Вставити такти', (p) => { res = rangePaste(p, clip, at, tr && tr.id); });
+    this.range = { t0: at, t1: Math.min(this.project.bars * BEATS_PER_BAR, at + clip.span) };
+    this.syncLength(before); this.invalidate(); this.refreshUi();
+    this.toast(res.notes + res.lines ? `Вставлено: нот ${res.notes}, ліній ${res.lines}` : 'Немає що вставляти');
+  }
+  // Copy the selected bars and paste them right after the selection; the selection then moves onto the copy,
+  // so pressing it again keeps stacking the same block bar after bar.
+  rangeDuplicate(times = 1) {
+    if (!this.needRange()) return;
+    const tr = this.activeTrack(), { t0, t1 } = this.range, span = t1 - t0, before = this.project.bars;
+    const clip = rangeClip(this.project, t0, t1, this.prefs.rangeScope, tr && tr.id);
+    const [cn, cl] = this.clipCount(clip);
+    if (!cn && !cl) { this.toast('У вибраних тактах немає нот чи ліній'); return; }
+    let at = t1, notes = 0, lines = 0;
+    this.store.transact('Дублювати такти', (p) => { for (let i = 0; i < times; i++) { const r = rangePaste(p, clip, at, tr && tr.id); notes += r.notes; lines += r.lines; at += span; } });
+    const tMax = this.project.bars * BEATS_PER_BAR;
+    this.rangeClip = clip;
+    this.range = { t0: Math.min(t1 + span * (times - 1), tMax - 1), t1: Math.min(at, tMax) };
+    this.syncLength(before); this.invalidate(); this.refreshUi();
+    this.toast(`Продубльовано ×${times}: нот ${notes}, ліній ${lines}` + (this.project.bars > before ? ` · довжину збільшено до ${this.project.bars} тактів` : ''), 2600);
+  }
+  rangeClearContent() {
+    if (!this.needRange()) return;
+    const tr = this.activeTrack(), { t0, t1 } = this.range; let n = 0;
+    this.store.transact('Очистити такти', (p) => { n = rangeClear(p, t0, t1, this.prefs.rangeScope, tr && tr.id); });
+    this.invalidate(); this.refreshUi(); this.toast(`Видалено: ${n}`);
+  }
+
+  // ---------- duration / frequency edits ----------
+  transformRows(apply) {
+    const row = (title, items) => h('div', { class: 'tfrow' }, h('span', {}, title), ...items.map(([t, o, tip]) => h('button', { type: 'button', title: tip || t, onclick: () => apply(o) }, t)));
+    return [
+      row('Тривалість', [['×½', { stretch: 0.5 }, 'Скоротити вдвічі'], ['×¾', { stretch: 0.75 }], ['×1,5', { stretch: 1.5 }], ['×2', { stretch: 2 }, 'Подовжити вдвічі']]),
+      row('Висота', [['−12', { semis: -12 }, 'Октава вниз'], ['−1', { semis: -1 }, 'Півтон вниз'], ['+1', { semis: 1 }, 'Півтон вгору'], ['+12', { semis: 12 }, 'Октава вгору']]),
+      row('Розмах частот', [['×½', { pitchScale: 0.5 }, 'Стиснути діапазон висот'], ['×¾', { pitchScale: 0.75 }], ['×1,5', { pitchScale: 1.5 }], ['×2', { pitchScale: 2 }, 'Розширити діапазон висот']]),
+    ];
+  }
+  // Live sliders for the selected line; every slider starts again from the line as it was when the sheet opened.
+  lineTransformControls(f) {
+    const id = f.line.id, orig = f.line.raw.map((q) => [q[0], q[1]]);
+    const st = { stretch: 1, semis: 0, pitchScale: 1 };
+    const apply = () => {
+      const cur = this.fd.findLine(id); if (!cur) return;
+      this.store.begin();
+      cur.line.raw = orig.map((q) => [q[0], q[1]]);
+      const tmp = { notes: [], lines: [cur.line] };
+      transformTrack(this.project, tmp, { ...st });
+      if (!tmp.lines.length) computeAllLines(this.project); // squeezed out of the canvas: keep the last valid shape
+      this.store.live();
+    };
+    const sl = (label, key, min, max, step, fmt) => {
+      const out = h('output', {}, fmt(st[key]));
+      const input = h('input', { type: 'range', min, max, step, 'aria-label': label, oninput: () => { st[key] = +input.value; out.textContent = fmt(st[key]); apply(); }, onchange: () => { this.store.commit('Лінія: ' + label.toLowerCase()); } });
+      input.value = st[key];
+      return h('label', { class: 'row' }, h('span', {}, label), input, out);
+    };
+    return [h('h3', {}, 'Тривалість і частота лінії'),
+      sl('Тривалість', 'stretch', 0.25, 4, 0.05, (v) => '×' + v.toFixed(2)),
+      sl('Висота', 'semis', -24, 24, 1, (v) => (v > 0 ? '+' : '') + v + ' пт'),
+      sl('Розмах частот', 'pitchScale', 0, 2, 0.05, (v) => '×' + v.toFixed(2)),
+      h('p', { class: 'note' }, 'Тривалість також можна змінити, потягнувши за білі кружечки на кінцях лінії (інструмент «Вибір»).')];
+  }
+
+  openRangeSheet() {
+    const r = this.range, bars = this.project.bars;
+    const num = (v, label) => h('input', { type: 'number', min: 1, max: bars, step: 1, value: v, 'aria-label': label, inputmode: 'numeric' });
+    const fromIn = num(r ? Math.floor(r.t0 / BEATS_PER_BAR) + 1 : 1, 'З такту'), toIn = num(r ? Math.ceil(r.t1 / BEATS_PER_BAR) : 1, 'До такту');
+    const applySel = () => { const a = clamp(Math.round(+fromIn.value) || 1, 1, bars), b = clamp(Math.round(+toIn.value) || a, a, bars); this.setRange((a - 1) * BEATS_PER_BAR, b * BEATS_PER_BAR); this.openRangeSheet(); };
+    fromIn.onchange = applySel; toIn.onchange = applySel;
+    const times = h('select', { 'aria-label': 'Повторів' }, [1, 2, 3, 4, 8].map((n) => h('option', { value: n }, `×${n}`)));
+    const act = (fn) => () => { fn(); this.closeSheet(); };
+    this.openSheet('Такти',
+      h('p', { class: 'note' }, r ? `Вибрано: такти ${Math.floor(r.t0 / BEATS_PER_BAR) + 1}–${Math.ceil(r.t1 / BEATS_PER_BAR)}.` : 'Нічого не вибрано: інструментом «▭ Такти» проведіть по таймлайну (Shift — з точністю до долі) або вкажіть такти нижче.'),
+      h('label', { class: 'row' }, h('span', {}, 'З такту'), fromIn), h('label', { class: 'row' }, h('span', {}, 'До такту'), toIn),
+      h('div', { class: 'btnrow' }, h('button', { onclick: () => { this.setRange(0, bars * BEATS_PER_BAR); this.openRangeSheet(); } }, 'Усі такти'), h('button', { onclick: act(() => this.clearRange()) }, 'Зняти вибір')),
+      this.select('Які доріжки', [['all', 'Усі доріжки (як є)'], ['active', 'Лише активна доріжка']], () => this.prefs.rangeScope, (v) => { this.prefs.rangeScope = v; this.persistPrefs(); }),
+      h('h3', {}, 'Дії'),
+      h('div', { class: 'btnrow' }, h('button', { onclick: act(() => this.rangeCopy()) }, 'Копіювати'), h('button', { onclick: act(() => this.rangePasteHere()) }, 'Вставити сюди')),
+      h('label', { class: 'row' }, h('span', {}, 'Дубль у наступні'), times),
+      h('div', { class: 'btnrow' }, h('button', { class: 'primary', onclick: act(() => this.rangeDuplicate(+times.value)) }, '⧉ Дублювати далі'), h('button', { class: 'danger', onclick: act(() => this.rangeClearContent()) }, 'Очистити такти')),
+      h('p', { class: 'note' }, 'Ноти й лінії повертаються у свої доріжки з тими самими відступами всередині такту. Якщо місця не вистачає, композиція подовжується (до 32 тактів). «Вставити сюди» кладе копію на початок вибраних тактів, тож спочатку виберіть цільові такти. Ударні копіювати не треба: їхній патерн повторюється сам. Усе скасовується кнопкою ↶ одним кроком.'));
   }
 
   // ---------- shell ----------
@@ -219,6 +354,9 @@ class App {
       btn('✎ Малювати', () => { this.prefs.tool = 'draw'; this.persistPrefs(); this.refreshUi(); }, { active: () => this.prefs.tool === 'draw', wide: true });
       btn('⬚ Вибір', () => { this.prefs.tool = 'select'; this.persistPrefs(); this.refreshUi(); }, { active: () => this.prefs.tool === 'select', wide: true });
       btn('⌫ Гумка', () => { this.prefs.tool = 'erase'; this.persistPrefs(); this.refreshUi(); }, { active: () => this.prefs.tool === 'erase', wide: true });
+      btn('▭ Такти', () => { this.prefs.tool = 'range'; this.persistPrefs(); this.refreshUi(); if (!this.range) this.toast('Проведіть по таймлайну, щоб вибрати такти (Shift — по долях)', 2600); }, { active: () => this.prefs.tool === 'range', title: 'Вибрати такти для копіювання на всіх доріжках', wide: true });
+      btn('⧉ Такти →', () => this.rangeDuplicate(1), { title: 'Продублювати вибрані такти в наступні (усі доріжки, та сама конфігурація)', wide: true });
+      btn('Такти…', () => this.openRangeSheet(), { title: 'Копіювати, вставити, дублювати, очистити такти', wide: true });
     };
     if (v === 'draw') {
       tools(); sep();
@@ -352,7 +490,7 @@ class App {
       this.toggle('Чути тон під час малювання', () => this.prefs.monitor, (v) => { this.prefs.monitor = v; this.persistPrefs(); }),
       this.toggle('Підсвічувати ноти ладу', () => this.prefs.showScale, (v) => { this.prefs.showScale = v; this.persistPrefs(); this.invalidate(); }),
     ];
-    if (f) body.push(h('h3', {}, 'Вибрана лінія'), h('div', { class: 'btnrow' },
+    if (f) body.push(...this.lineTransformControls(f), h('h3', {}, 'Вибрана лінія'), h('div', { class: 'btnrow' },
       h('button', { onclick: () => { this.fd.reverseSelected(); } }, 'Реверс у часі'), h('button', { onclick: () => { this.fd.flipSelected(); } }, 'Віддзеркалити по висоті'),
       h('button', { onclick: () => { this.fd.duplicateSelected(); this.closeSheet(); } }, 'Дублювати'), h('button', { class: 'danger', onclick: () => { this.fd.deleteSelected(); this.closeSheet(); } }, 'Видалити')));
     this.openSheet('Лінія', ...body);
@@ -367,6 +505,12 @@ class App {
     const body = [
       h('label', { class: 'row' }, h('span', {}, sel.length ? `Гучність (${sel.length})` : 'Гучність (виберіть ноти)'), velIn),
       h('div', { class: 'btnrow' }, h('button', { onclick: () => pr.quantize() }, 'Квантувати'), h('button', { onclick: () => pr.reverse() }, 'Реверс'), h('button', { onclick: () => pr.mirror() }, 'Віддзеркалити')),
+      h('h3', {}, sel.length ? 'Тривалість і висота вибраних нот' : 'Тривалість і висота всієї доріжки'),
+      ...this.transformRows((o) => {
+        const only = sel.length ? { notes: new Set(sel.map((n) => n.id)), lines: new Set() } : null;
+        this.store.transact('Зміна нот', (p) => { transformTrack(p, p.tracks.find((x) => x.id === tr.id), o, only); });
+        this.invalidate(); this.toast(sel.length ? 'Застосовано до вибраних нот' : 'Застосовано до всієї доріжки');
+      }),
       h('h3', {}, 'Генерація'),
       h('div', { class: 'btnrow' },
         h('button', { onclick: () => { const src = sel.length ? sel : tr.notes; this.store.transact('Гармонія', () => { const added = harmonize(tr, src, this.project); pr.sel = new Set(added.map((n) => n.id)); }); this.closeSheet(); } }, 'Додати гармонію (3-я + 5-а)'),
@@ -405,6 +549,8 @@ class App {
         this.slider('Resonance', () => find().res, (v) => upd((tr) => { tr.res = v; }), { min: 0, max: 20, step: 0.1, fmt: (v) => v.toFixed(1) + ' dB', title: 'Фільтр' }),
         this.slider('Drive', () => find().drive, (v) => upd((tr) => { tr.drive = v; }), { title: 'Drive' }));
     }
+    if (!isDrums(t)) body.push(h('h3', {}, 'Тривалість і частота всієї доріжки'),
+      ...this.transformRows((o) => { this.store.transact('Зміна доріжки', (p) => { transformTrack(p, p.tracks.find((x) => x.id === id), o); }); this.toast('Застосовано до всієї доріжки (ноти й лінії)'); }));
     body.push(h('h3', {}, 'Мікс'),
       this.slider('Гучність', () => find().vol, (v) => upd((tr) => { tr.vol = v; }), { title: 'Гучність' }),
       this.slider('Панорама', () => find().pan, (v) => upd((tr) => { tr.pan = v; }), { min: -1, max: 1, step: 0.02, fmt: (v) => (v === 0 ? 'C' : v < 0 ? 'L' + Math.round(-v * 100) : 'R' + Math.round(v * 100)), title: 'Панорама' }),
@@ -475,12 +621,20 @@ class App {
       if (meta && e.key.toLowerCase() === 's') { e.preventDefault(); this.saveNow(); this.toast('Збережено', 900); return; }
       if (typing || !$('sheet').hidden) { if (e.key === 'Escape' && !$('sheet').hidden) this.closeSheet(); return; }
       if (e.code === 'Space') { e.preventDefault(); this.togglePlay(); return; }
+      if (this.prefs.tool === 'range' && this.range && (this.prefs.view === 'draw' || this.prefs.view === 'notes')) {
+        const k = e.key.toLowerCase();
+        if (meta && k === 'c') { e.preventDefault(); this.rangeCopy(); return; }
+        if (meta && k === 'v') { e.preventDefault(); this.rangePasteHere(); return; }
+        if (meta && k === 'd') { e.preventDefault(); this.rangeDuplicate(1); return; }
+        if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); this.rangeClearContent(); return; }
+        if (e.key === 'Escape') { e.preventDefault(); this.clearRange(); return; }
+      }
       const ed = this.editors[this.prefs.view];
       if (ed && ed.key && ed.key(e)) { e.preventDefault(); return; }
       if (meta || e.altKey) return;
       const idx = '1234'.indexOf(e.key);
       if (idx >= 0) { this.setView(VIEWS[idx][0]); return; }
-      const toolKey = { d: 'draw', s: 'select', e: 'erase' }[e.key.toLowerCase()];
+      const toolKey = { d: 'draw', s: 'select', e: 'erase', r: 'range' }[e.key.toLowerCase()];
       if (toolKey && ed) { this.prefs.tool = toolKey; this.persistPrefs(); this.refreshUi(); }
     });
     document.addEventListener('visibilitychange', () => { if (document.hidden) { this.saveNow(); if (this.transport) this.transport.stop(); } });

@@ -5,7 +5,7 @@ import { processLine, pitchAt, lineFreqs } from '../js/curve.js';
 import { inScale, nearestScaleMidi } from '../js/scales.js';
 import { createProject, sanitizeProject, makeNote, makeLine, computeAllLines, serialize, exportPayload, demoProject, totalBeats } from '../js/model.js';
 import { Store } from '../js/store.js';
-import { resolveOverlaps, copyNotes, pasteNotes, reverseNotes, mirrorNotes, reverseLine, flipLine, moveLineRaw } from '../js/ops.js';
+import { resolveOverlaps, copyNotes, pasteNotes, reverseNotes, mirrorNotes, reverseLine, flipLine, moveLineRaw, rangeClip, rangePaste, rangeClear, transformTrack, ensureBars } from '../js/ops.js';
 import { buildMidi } from '../js/export.js';
 
 const near = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) <= eps, `${a} != ${b}`);
@@ -194,6 +194,64 @@ test('midi export has a valid header and one track per active track', () => {
   const bytes = buildMidi(p);
   assert.equal(String.fromCharCode(...bytes.slice(0, 4)), 'MThd');
   assert.ok(bytes.length > 200);
+});
+
+test('range: copy bars across all tracks and paste into the next bars keeps the exact layout', () => {
+  const p = createProject(); p.bars = 4;
+  const [lead, bass] = p.tracks;
+  lead.notes.push(makeNote(0.5, 1, 60), makeNote(5, 1, 62)); // second note is in bar 2
+  bass.notes.push(makeNote(2, 2, 36));
+  lead.lines.push(makeLine([[1, 60], [3, 72]], { mode: 'natural', amount: 0 }, p));
+  const clip = rangeClip(p, 0, 4);
+  assert.equal(clip.span, 4); assert.equal(clip.items.length, 2);
+  const res = rangePaste(p, clip, 4);
+  assert.deepEqual(res, { notes: 2, lines: 1 });
+  const n = lead.notes.map((x) => [x.t, x.d, x.m]).sort((a, b) => a[0] - b[0]);
+  assert.deepEqual(n, [[0.5, 1, 60], [4.5, 1, 60], [5, 1, 62]]); // same offsets, one bar later (bar-2 note untouched)
+  assert.deepEqual(bass.notes.map((x) => [x.t, x.d, x.m]).sort((a, b) => a[0] - b[0]), [[2, 2, 36], [6, 2, 36]]);
+  assert.deepEqual(lead.lines[1].raw, [[5, 60], [7, 72]]); assert.ok(lead.lines[1].pts.length > 2);
+  assert.ok(lead.lines[1].id !== lead.lines[0].id && lead.notes.every((x, i, a) => a.findIndex((y) => y.id === x.id) === i), 'new ids');
+});
+
+test('range: pasting past the end extends the composition (max 32 bars) and clips what does not fit', () => {
+  const p = createProject(); p.bars = 2;
+  p.tracks[0].notes.push(makeNote(0, 1, 60), makeNote(4, 1, 62));
+  rangePaste(p, rangeClip(p, 0, 8), 8);
+  assert.equal(p.bars, 4); assert.equal(p.tracks[0].notes.length, 4);
+  const q = createProject(); q.bars = 32; q.tracks[0].notes.push(makeNote(0, 1, 60), makeNote(4, 2, 62));
+  const r = rangePaste(q, rangeClip(q, 0, 8), 126);
+  assert.equal(q.bars, 32); assert.equal(r.notes, 1, 'note at 130 is past the end and is dropped');
+  const e = createProject(); ensureBars(e, 1000); assert.equal(e.bars, 32);
+});
+
+test('range: "active track" scope copies one track and pastes into the chosen track; clear removes only that range', () => {
+  const p = createProject(); const [lead, bass] = p.tracks;
+  lead.notes.push(makeNote(1, 1, 60)); bass.notes.push(makeNote(1, 1, 40));
+  const clip = rangeClip(p, 0, 4, 'active', lead.id);
+  assert.equal(clip.items.length, 1);
+  rangePaste(p, clip, 4, bass.id);
+  assert.deepEqual(bass.notes.map((x) => [x.t, x.m]).sort((a, b) => a[0] - b[0]), [[1, 40], [5, 60]]);
+  assert.equal(lead.notes.length, 1);
+  assert.equal(rangeClear(p, 4, 8, 'all'), 1); assert.equal(bass.notes.length, 1);
+  assert.deepEqual(rangeClip(p, 8, 12).items, []);
+});
+
+test('transformTrack: duration stretch, transpose and frequency-range scaling of notes and lines', () => {
+  const p = createProject(); p.bars = 8; const tr = p.tracks[0];
+  tr.notes.push(makeNote(4, 1, 60), makeNote(6, 2, 72));
+  tr.lines.push(makeLine([[4, 50], [8, 70]], { mode: 'natural', amount: 0 }, p));
+  transformTrack(p, tr, { stretch: 2 });
+  assert.deepEqual(tr.notes.map((n) => [n.t, n.d]), [[4, 2], [8, 4]]);
+  assert.deepEqual(tr.lines[0].raw, [[4, 50], [12, 70]]); assert.ok(Math.abs(tr.lines[0].pts[tr.lines[0].pts.length - 1].t - 12) < 1e-9);
+  transformTrack(p, tr, { semis: 12 });
+  assert.deepEqual(tr.notes.map((n) => n.m), [72, 84]); assert.deepEqual(tr.lines[0].raw.map((q) => q[1]), [62, 82]);
+  transformTrack(p, tr, { pitchScale: 0 }); // collapse the frequency range onto the mean
+  assert.equal(new Set(tr.notes.map((n) => n.m)).size, 1);
+  transformTrack(p, tr, { stretch: 100 }); // everything past 8 bars is dropped, not wrapped
+  assert.ok(tr.notes.every((n) => n.t + n.d <= 32 + 1e-9));
+  const only = createProject(); only.tracks[0].notes.push(makeNote(0, 1, 60), makeNote(2, 1, 60));
+  transformTrack(only, only.tracks[0], { semis: 5 }, { notes: new Set([only.tracks[0].notes[1].id]) });
+  assert.deepEqual(only.tracks[0].notes.map((n) => n.m), [60, 65]);
 });
 
 test('serialize omits derived pts', () => {

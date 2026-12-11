@@ -180,6 +180,119 @@ async function suite() {
     assert.equal((await linesOf(page)).length, 4, 'copies survive reload');
   });
 
+  await t('bars: select bars, duplicate into the next bars for ALL tracks with the same layout; one undo step; length grows', async (page) => {
+    await A(page, async () => {
+      const { makeLine } = await import('./js/model.js');
+      window.__dys.store.transact('t', (p) => {
+        p.bars = 1;
+        p.tracks[0].notes.push({ id: 'a', t: 0.5, d: 1, m: 60, v: 0.8 }, { id: 'b', t: 2, d: 0.5, m: 64, v: 0.8 });
+        p.tracks[1].notes.push({ id: 'c', t: 1, d: 2, m: 36, v: 0.8 });
+        p.tracks[0].lines.push(makeLine([[1, 60], [3, 72]], { mode: 'natural', amount: 0 }, p));
+      });
+    });
+    await setView(page, 'notes'); await sleep(150);
+    await page.click('#toolbar >> text=▭ Такти');
+    const g = await prGeo(page);
+    await mouseDrag(page, [[gx(g, 0.4), gy(g, 70)], [gx(g, 3.2), gy(g, 70)]], 8);
+    assert.deepEqual(await A(page, () => window.__dys.range), { t0: 0, t1: 4 });
+    const before = await undoLen(page);
+    await page.click('#toolbar >> text=⧉ Такти →');
+    let p = await proj(page);
+    const tup = (arr) => arr.map((n) => [n.t, n.d, n.m]).sort((a, b) => a[0] - b[0]);
+    assert.equal(p.bars, 2, 'composition extended');
+    assert.deepEqual(tup(p.tracks[0].notes), [[0.5, 1, 60], [2, 0.5, 64], [4.5, 1, 60], [6, 0.5, 64]]);
+    assert.deepEqual(tup(p.tracks[1].notes), [[1, 2, 36], [5, 2, 36]]);
+    assert.deepEqual(p.tracks[0].lines.map((l) => l.raw[0]), [[1, 60], [5, 60]]);
+    assert.equal(await undoLen(page), before + 1, 'one undo step for all tracks');
+    assert.deepEqual(await A(page, () => window.__dys.range), { t0: 4, t1: 8 }, 'selection moved onto the copy');
+    await page.click('#toolbar >> text=⧉ Такти →'); // press again: the same block lands in bar 3
+    p = await proj(page); assert.equal(p.bars, 3); assert.equal(p.tracks[0].notes.length, 6); assert.equal(p.tracks[1].notes.length, 3);
+    await page.keyboard.press('Control+z');
+    p = await proj(page); assert.equal(p.bars, 2); assert.equal(p.tracks[0].notes.length, 4);
+    await page.keyboard.press('Control+z');
+    p = await proj(page); assert.equal(p.bars, 1); assert.equal(p.tracks[0].notes.length, 2); assert.equal(p.tracks[1].notes.length, 1);
+  });
+
+  await t('bars: Free Draw range, "Bars…" sheet — repeat x3, copy/paste to chosen bars, single-track scope, clear', async (page) => {
+    await A(page, async () => {
+      const { makeLine } = await import('./js/model.js');
+      window.__dys.store.transact('t', (p) => {
+        p.bars = 8;
+        p.tracks[0].notes.push({ id: 'a', t: 1, d: 1, m: 60, v: 0.8 });
+        p.tracks[1].notes.push({ id: 'c', t: 2, d: 1, m: 36, v: 0.8 });
+        p.tracks[0].lines.push(makeLine([[0.5, 60], [3, 72]], { mode: 'natural', amount: 0 }, p));
+      });
+    });
+    await page.click('#toolbar >> text=▭ Такти');
+    const g = await fdGeo(page);
+    await mouseDrag(page, [[g.l + g.x0 + (0.2 - g.x0) * g.ppb, g.t + 100], [g.l + (3.5 - g.x0) * g.ppb, g.t + 100]], 6);
+    assert.deepEqual(await A(page, () => window.__dys.range), { t0: 0, t1: 4 });
+    await page.click('#toolbar >> text=Такти…');
+    await page.selectOption('#sheetBody select[aria-label="Повторів"]', '3');
+    await page.click('#sheetBody >> text=⧉ Дублювати далі');
+    let p = await proj(page);
+    assert.deepEqual(p.tracks[0].notes.map((n) => n.t).sort((a, b) => a - b), [1, 5, 9, 13]);
+    assert.deepEqual(p.tracks[1].notes.map((n) => n.t).sort((a, b) => a - b), [2, 6, 10, 14]);
+    assert.equal(p.tracks[0].lines.length, 4); assert.equal(p.bars, 8);
+    // copy bar 1, paste into bar 7 (select the target bar first)
+    await A(page, () => window.__dys.setRange(0, 4));
+    await page.click('#toolbar >> text=Такти…'); await page.click('#sheetBody >> text=Копіювати');
+    await A(page, () => window.__dys.setRange(24, 28));
+    await page.click('#toolbar >> text=Такти…'); await page.click('#sheetBody >> text=Вставити сюди');
+    p = await proj(page); assert.ok(p.tracks[0].notes.some((n) => n.t === 25) && p.tracks[1].notes.some((n) => n.t === 26));
+    // single-track scope: only the active track is copied
+    await page.click('#toolbar >> text=Такти…'); await page.selectOption('#sheetBody select >> nth=0', 'active'); await page.click('#sheetClose');
+    await A(page, () => window.__dys.setRange(0, 4));
+    const bassBefore = (await proj(page)).tracks[1].notes.length;
+    await page.click('#toolbar >> text=⧉ Такти →');
+    p = await proj(page); assert.equal(p.tracks[1].notes.length, bassBefore, 'bass untouched in single-track scope');
+    // clear
+    await A(page, () => window.__dys.setRange(4, 8));
+    await page.click('#toolbar >> text=Такти…'); await page.click('#sheetBody >> text=Очистити такти');
+    p = await proj(page); assert.ok(!p.tracks[0].notes.some((n) => n.t >= 4 && n.t < 8));
+    await page.keyboard.press('Control+z'); assert.ok((await proj(page)).tracks[0].notes.some((n) => n.t >= 4 && n.t < 8));
+  });
+
+  await t('line: duration by dragging an end handle, duration/pitch/range sliders, whole-track transform', async (page) => {
+    const g = await fdGeo(page);
+    await setPrefs(page, { snap: 'off' });
+    await mouseDrag(page, [[g.l + 100, g.t + 300], [g.l + 400, g.t + 250]], 10);
+    await setPrefs(page, { tool: 'select' });
+    await page.mouse.click(g.l + 250, g.t + 275);
+    const line = (await linesOf(page))[0];
+    const a0 = line.raw[0].slice(), b0 = line.raw[line.raw.length - 1].slice();
+    const endX = g.l + (b0[0] - g.x0) * g.ppb, endY = g.t + (g.pTop - line.pts[line.pts.length - 1].p) * g.ppm;
+    const undo0 = await undoLen(page);
+    await mouseDrag(page, [[endX, endY], [endX + 150, endY]], 10);
+    const l2 = (await linesOf(page))[0];
+    assert.ok(Math.abs(l2.raw[0][0] - a0[0]) < 1e-6, 'start fixed');
+    assert.ok(Math.abs(l2.raw[l2.raw.length - 1][0] - (b0[0] + 150 / g.ppb)) < 0.1, `end moved ${l2.raw[l2.raw.length - 1][0]} vs ${b0[0] + 150 / g.ppb}`);
+    assert.equal(await undoLen(page), undo0 + 1);
+    // sliders
+    await page.click('#toolbar >> text=Лінія…');
+    const span0 = l2.raw[l2.raw.length - 1][0] - l2.raw[0][0], p0 = l2.raw[0][1];
+    await page.locator('#sheetBody input[aria-label="Тривалість"]').fill('0.5');
+    await page.locator('#sheetBody input[aria-label="Висота"]').fill('12');
+    let l3 = (await linesOf(page))[0];
+    assert.ok(Math.abs((l3.raw[l3.raw.length - 1][0] - l3.raw[0][0]) - span0 * 0.5) < 1e-6, 'duration halved');
+    assert.ok(Math.abs(l3.raw[0][1] - (p0 + 12)) < 1e-6 || l3.raw[0][1] > p0 + 5, 'transposed');
+    await page.click('#sheetClose');
+    await page.keyboard.press('Control+z'); await page.keyboard.press('Control+z');
+    l3 = (await linesOf(page))[0]; assert.ok(Math.abs((l3.raw[l3.raw.length - 1][0] - l3.raw[0][0]) - span0) < 1e-6, 'slider edits undo');
+    // whole-track transform from the track sheet
+    await addNote(page, 4, 1, 60); await addNote(page, 6, 2, 72);
+    await page.click('#trackbar .gear');
+    await page.locator('.tfrow', { hasText: 'Тривалість' }).getByText('×2', { exact: true }).click();
+    const n = (await notesOf(page)).sort((a, b) => a.t - b.t);
+    const anchor = Math.min(4, (await linesOf(page))[0].raw[0][0]); // the whole track stretches around its earliest item
+    const want = [[anchor + (4 - anchor) * 2, 2], [anchor + (6 - anchor) * 2, 4]];
+    assert.ok(n.every((x, i) => Math.abs(x.t - want[i][0]) < 1e-6 && Math.abs(x.d - want[i][1]) < 1e-6), `notes ${JSON.stringify(n.map((x) => [x.t, x.d]))} vs ${JSON.stringify(want)}`);
+    await page.locator('.tfrow', { hasText: 'Висота' }).getByText('+12', { exact: true }).click();
+    assert.deepEqual((await notesOf(page)).sort((a, b) => a.t - b.t).map((x) => x.m), [72, 84]);
+    await page.click('#sheetClose'); await page.keyboard.press('Control+z'); await page.keyboard.press('Control+z');
+    assert.deepEqual((await notesOf(page)).sort((a, b) => a.t - b.t).map((x) => [x.t, x.d, x.m]), [[4, 1, 60], [6, 2, 72]]);
+  });
+
   await t('free draw: select tool moves a line, one undo step, eraser deletes', async (page) => {
     const g = await fdGeo(page);
     await mouseDrag(page, [[g.l + 100, g.t + 300], [g.l + 400, g.t + 300]], 10);

@@ -85,7 +85,7 @@ export class PianoRoll {
     if (p.x < KEYW || p.y < RULER) { this.c.style.cursor = 'pointer'; return; }
     const tool = this.app.prefs.tool;
     const h = this.hit(vx, vy, false);
-    this.c.style.cursor = tool === 'erase' ? 'cell' : h ? (h.zone === 'resize' ? 'ew-resize' : 'grab') : tool === 'draw' ? 'crosshair' : 'default';
+    this.c.style.cursor = tool === 'range' ? 'crosshair' : tool === 'erase' ? 'cell' : h ? (h.zone === 'resize' ? 'ew-resize' : 'grab') : tool === 'draw' ? 'crosshair' : 'default';
   }
 
   // ---- gestures ----
@@ -97,6 +97,7 @@ export class PianoRoll {
     if (p.y < RULER && p.x >= KEYW) { this.drag = { kind: 'ruler' }; this.setMarker(this.vp.xToTime(p.x - KEYW)); return; }
     if (p.x < KEYW) { this.drag = { kind: 'keys', m: -1 }; this.keyPreview(p); return; }
     const vx = p.x - KEYW, vy = p.y - RULER;
+    if (tool === 'range') { this.drag = { kind: 'range' }; app.rangeStart(this.vp.xToTime(vx), e.shiftKey); return; }
     const h = this.hit(vx, vy, touch);
     if (tool === 'erase') {
       app.store.begin(); this.drag = { kind: 'erase' }; this.eraseAt(vx, vy, touch); return;
@@ -157,6 +158,7 @@ export class PianoRoll {
     const app = this.app, vx = p.x - KEYW, vy = p.y - RULER, vp = this.vp, tr = this.track;
     if (d.kind === 'ruler') { this.setMarker(vp.xToTime(vx)); return; }
     if (d.kind === 'keys') { this.keyPreview(p); return; }
+    if (d.kind === 'range') { this.autoScroll(vx, vy); app.rangeUpdate(vp.xToTime(vx)); return; }
     if (d.kind === 'none') return;
     this.autoScroll(vx, vy);
     if (d.kind === 'erase') { this.eraseAt(vx, vy, this.isTouch(e)); return; }
@@ -205,6 +207,7 @@ export class PianoRoll {
     const app = this.app, tr = this.track;
     if (!d) return;
     if (d.kind === 'ruler' || d.kind === 'keys') { app.invalidate(); return; }
+    if (d.kind === 'range') { app.rangeEnd(); return; }
     if (d.kind === 'marquee') { app.refreshUi(); app.invalidate(); return; }
     if (d.kind === 'none') { app.store.commit(''); return; }
     if (d.kind === 'erase') { app.store.commit('Видалити ноти'); app.refreshUi(); return; }
@@ -356,6 +359,7 @@ export class PianoRoll {
     // end of composition shading
     const endX = vp.timeToX(this.tMax);
     drawTimeGrid(g, vp, this.step, vp.h, false);
+    app.drawRange(g, vp, vp.h);
     if (endX < vp.w) { g.fillStyle = 'rgba(0,0,0,.45)'; g.fillRect(endX, 0, vp.w - endX, vp.h); }
     // ghosts: other tracks' notes and lines
     for (const t of project.tracks) {

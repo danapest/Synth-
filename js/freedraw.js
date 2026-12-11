@@ -60,7 +60,11 @@ export class FreeDraw {
       pinch: (g) => { this.vp.zoomX(g.fx, g.cx); this.vp.zoomY(g.fy, g.cy); this.vp.panBy(g.dx, g.dy); this.app.invalidate(); },
       wheel: (p, e) => { wheelNavigate(this.vp, p, e); this.app.invalidate(); },
       zoomGesture: (p, f) => { this.vp.zoomX(f, p.x); this.vp.zoomY(f, p.y); this.app.invalidate(); },
-      hover: (p) => { this.c.style.cursor = this.app.prefs.tool === 'draw' ? 'crosshair' : this.app.prefs.tool === 'erase' ? 'cell' : (this.hitLine(p.x, p.y) ? 'move' : 'default'); },
+      hover: (p) => {
+        const tool = this.app.prefs.tool, sel = this.selected && this.findLine(this.selected);
+        this.c.style.cursor = tool === 'draw' || tool === 'range' ? 'crosshair' : tool === 'erase' ? 'cell'
+          : sel && this.hitHandle(sel.line, p) ? 'ew-resize' : (this.hitLine(p.x, p.y) ? 'move' : 'default');
+      },
     });
   }
 
@@ -87,6 +91,15 @@ export class FreeDraw {
     return best;
   }
 
+  // Which end handle (if any) of the selected line is under the pointer.
+  hitHandle(line, p) {
+    if (!line.pts || line.pts.length < 2) return null;
+    const vp = this.vp, a = line.pts[0], b = line.pts[line.pts.length - 1], r = this.touchTol + 4;
+    const da = Math.hypot(p.x - vp.timeToX(a.t), p.y - vp.pitchToY(a.p)), db = Math.hypot(p.x - vp.timeToX(b.t), p.y - vp.pitchToY(b.p));
+    if (Math.min(da, db) > r) return null;
+    return da <= db ? 'start' : 'end';
+  }
+
   down(p, e) {
     this.lastType = e.pointerType;
     const app = this.app, tool = app.prefs.tool;
@@ -98,7 +111,16 @@ export class FreeDraw {
       if (app.prefs.monitor) { const [, pitch] = this.stroke.raw[0]; app.engine.monitorStart(track, midiToFreq(pitch)); }
     } else if (tool === 'erase') {
       app.store.begin(); this.erasing = true; this.eraseAt(p, p);
+    } else if (tool === 'range') {
+      this.ranging = true; app.rangeStart(this.vp.xToTime(p.x), e.shiftKey);
     } else {
+      const sel = this.selected && this.findLine(this.selected), handle = sel && this.hitHandle(sel.line, p);
+      if (handle) { // drag an end of the selected line: stretch its duration, the other end stays put
+        app.store.begin();
+        const a = sel.line.pts[0].t, b = sel.line.pts[sel.line.pts.length - 1].t;
+        this.drag = { id: sel.line.id, handle, raw: sel.line.raw.map((q) => [q[0], q[1]]), t0: a, t1: b, moved: false };
+        app.invalidate(); return;
+      }
       const hit = this.hitLine(p.x, p.y);
       if (hit) {
         app.store.begin();
@@ -129,6 +151,23 @@ export class FreeDraw {
     } else if (this.erasing) {
       const prev = this.lastErase || p;
       this.eraseAt(prev, p); this.lastErase = p;
+    } else if (this.ranging) {
+      app.rangeUpdate(this.vp.xToTime(p.x));
+    } else if (this.drag && this.drag.handle) {
+      const f = this.findLine(this.drag.id); if (!f) return;
+      const d = this.drag, vp = this.vp;
+      d.moved = true;
+      let t = clamp(vp.xToTime(p.x), 0, vp.tMax);
+      const step = snapStep(app.prefs.snap);
+      if (step && !e.shiftKey) t = snapRound(t, step);
+      const anchor = d.handle === 'start' ? d.t1 : d.t0, orig = d.handle === 'start' ? d.t0 : d.t1;
+      const dir = Math.sign(orig - anchor) || 1;
+      const maxSpan = dir > 0 ? vp.tMax - anchor : anchor;
+      const span = clamp(Math.abs(t - anchor), Math.min(0.25, maxSpan), maxSpan);
+      const k = span / Math.abs(orig - anchor);
+      f.line.raw = d.raw.map((q) => [anchor + (q[0] - anchor) * k, q[1]]);
+      computeLine(f.line, this.project);
+      app.store.live();
     } else if (this.drag) {
       const f = this.findLine(this.drag.id); if (!f) return;
       const vp = this.vp, d = this.drag;
@@ -163,6 +202,11 @@ export class FreeDraw {
     } else if (this.erasing) {
       this.erasing = false; this.lastErase = null;
       app.store.commit('Стерти');
+    } else if (this.ranging) {
+      this.ranging = false; app.rangeEnd();
+    } else if (this.drag && this.drag.handle) {
+      const d = this.drag; this.drag = null;
+      app.store.commit('Тривалість лінії');
     } else if (this.drag) {
       const d = this.drag; this.drag = null;
       if (d.dup && !d.moved) { app.store.cancel(); this.selected = null; app.toast('Перетягніть лінію, щоб створити копію', 1800); } // a copy lying exactly on the original would be invisible
@@ -173,6 +217,7 @@ export class FreeDraw {
 
   cancelGesture() {
     if (this.stroke) { this.stroke = null; this.preview = null; if (this.app.engine) this.app.engine.monitorStop(); }
+    if (this.ranging) { this.ranging = false; this.app.rangeEnd(); }
     if (this.erasing || this.drag) { this.erasing = false; this.drag = null; this.app.store.cancel(); }
     this.app.invalidate();
   }
@@ -276,6 +321,7 @@ export class FreeDraw {
       g.textAlign = 'left';
     }
     drawTimeGrid(g, vp, snapStep(app.prefs.snap), h);
+    app.drawRange(g, vp, h);
     // piano-roll notes as thin bars (shared timeline: both editors show everything)
     for (const tr of project.tracks) {
       if (isDrums(tr)) continue;
@@ -299,7 +345,7 @@ export class FreeDraw {
         drawPolyline(g, vp, l.pts, l.id === sel ? 3.5 : 2.5, col, alpha);
         if (l.id === sel && l.pts.length) {
           g.fillStyle = '#fff';
-          for (const q of [l.pts[0], l.pts[l.pts.length - 1]]) { g.beginPath(); g.arc(vp.timeToX(q.t), vp.pitchToY(q.p), 4, 0, 7); g.fill(); }
+          for (const q of [l.pts[0], l.pts[l.pts.length - 1]]) { g.beginPath(); g.arc(vp.timeToX(q.t), vp.pitchToY(q.p), 6, 0, 7); g.fill(); g.strokeStyle = '#0a121c'; g.lineWidth = 2; g.stroke(); }
         }
       }
     }
